@@ -27,12 +27,34 @@ events pass straight through to the desktop.
 
 ## Building
 
-Dependencies (Arch): `wayland`, `wayland-protocols`, `cairo`, `mesa`,
-`base-devel`.
+Dependencies: a C compiler, `pkg-config`, `wayland-scanner`,
+`wayland-protocols`, and the development headers for wayland-client,
+wayland-egl, cairo, EGL and OpenGL ES 2.
+
+Arch:
+
+```sh
+sudo pacman -S base-devel wayland wayland-protocols cairo mesa
+```
+
+Debian / Ubuntu:
+
+```sh
+sudo apt install build-essential pkg-config libwayland-dev libwayland-bin \
+                 wayland-protocols libcairo2-dev libegl-dev libgles-dev
+```
+
+On releases older than Debian 11 / Ubuntu 20.04, `libegl-dev` and `libgles-dev`
+are named `libegl1-mesa-dev` and `libgles2-mesa-dev`.
+
+Then:
 
 ```sh
 make
 ```
+
+If a dependency is missing, `make` says which one and which package provides
+it rather than failing on a missing header.
 
 The layer shell protocol XML ships in `protocols/`, so no separate
 `wlr-protocols` package is needed. `xdg-shell.xml` comes from
