@@ -29,8 +29,8 @@
 
 struct config cfg = {
 	.drops = 0,
-	.density = 320.0,
-	.speed = 1.0,
+	.density = 400.0,
+	.speed = 1.15,
 	.wind = 0.12,
 	.gust = 0.35,
 	.alpha = 1.0,
@@ -1301,8 +1301,8 @@ static void usage(const char *argv0)
 "A rain animation over the wallpaper (wlr-layer-shell, e.g. Hyprland/sway).\n"
 "\n"
 "  -n, --drops N       number of drops (default: derived from density)\n"
-"  -D, --density N     drops per megapixel (default 320)\n"
-"  -s, --speed N       speed multiplier (default 1.0)\n"
+"  -D, --density N     drops per megapixel (default 400)\n"
+"  -s, --speed N       speed multiplier (default 1.15)\n"
 "  -w, --wind N        wind slant, -1..1 (default 0.12)\n"
 "  -g, --gust N        gust strength (default 0.35)\n"
 "  -a, --alpha N       opacity 0..1 (default 1.0)\n"

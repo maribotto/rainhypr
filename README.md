@@ -84,8 +84,8 @@ sudo make install        # /usr/local/bin/rainhypr
 | Option | Meaning |
 | --- | --- |
 | `-n, --drops N` | number of drops (default derived from density) |
-| `-D, --density N` | drops per megapixel, default 320 |
-| `-s, --speed N` | speed multiplier, default 1.0 |
+| `-D, --density N` | drops per megapixel, default 400 |
+| `-s, --speed N` | speed multiplier, default 1.15 |
 | `-w, --wind N` | wind slant −1…1, default 0.12 |
 | `-g, --gust N` | gust strength, default 0.35 |
 | `-a, --alpha N` | opacity 0…1, default 1.0 |
@@ -133,7 +133,7 @@ correct regardless of startup order.
 ## Performance
 
 Measured at 3840×2160 @60 Hz, scale 2, Intel Core Ultra 7 255H (integrated Arc
-graphics), at the default density of 663 drops. Percentages are shares of
+graphics), at 663 drops (`-D 320`). Percentages are shares of
 **one** core, and Hyprland's own idle baseline (1.5 %) is included:
 
 | Settings | rainhypr | Hyprland | total |
@@ -248,7 +248,7 @@ because horizontal velocity is always the same fraction of vertical velocity.
 On top of that, each buffer remembers where it was drawn into last time, so
 clearing touches only those regions rather than the whole screen.
 
-Measured effect (3840×2160, 663 drops):
+Measured effect (3840×2160, 663 drops, `-D 320`):
 
 | Stage | before | after |
 | --- | --- | --- |
