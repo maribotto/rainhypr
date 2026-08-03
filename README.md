@@ -35,7 +35,13 @@ make
 ```
 
 The layer shell protocol XML ships in `protocols/`, so no separate
-`wlr-protocols` package is needed.
+`wlr-protocols` package is needed. `xdg-shell.xml` comes from
+`wayland-protocols`; the Makefile finds it via `pkg-config` and falls back to
+the usual system prefixes. If it lives somewhere else, point at it directly:
+
+```sh
+make WL_PROTO_DIR=/path/to/wayland-protocols
+```
 
 Installing (optional):
 

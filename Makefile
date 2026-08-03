@@ -8,13 +8,44 @@ CFLAGS  ?= -O2 -Wall -Wextra
 CFLAGS  += -std=c11 -Ibuild $(shell pkg-config --cflags $(PKGS))
 LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
 
-WAYLAND_SCANNER := $(shell pkg-config --variable=wayland_scanner wayland-scanner)
-WL_PROTO_DIR    := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
+WAYLAND_SCANNER := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/null)
+ifeq ($(strip $(WAYLAND_SCANNER)),)
+WAYLAND_SCANNER := $(shell command -v wayland-scanner 2>/dev/null)
+endif
+
+# pkg-config is the reliable way to find the protocol XMLs, but the .pc file is
+# missing on some setups, so fall back to the usual install prefixes.
+WL_PROTO_DIR ?= $(shell pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null)
+ifeq ($(strip $(WL_PROTO_DIR)),)
+WL_PROTO_DIR := $(firstword $(wildcard \
+                  /usr/share/wayland-protocols \
+                  /usr/local/share/wayland-protocols \
+                  /run/current-system/sw/share/wayland-protocols))
+endif
 
 # The layer shell protocol ships with the project; xdg-shell is needed because
 # layer-shell references the xdg_popup interface.
 XML_LAYER_SHELL := protocols/wlr-layer-shell-unstable-v1.xml
-XML_XDG_SHELL   := $(WL_PROTO_DIR)/stable/xdg-shell/xdg-shell.xml
+XML_XDG_SHELL   := $(wildcard $(WL_PROTO_DIR)/stable/xdg-shell/xdg-shell.xml)
+
+# Only complain when something is actually going to be built.
+ifeq ($(filter clean uninstall,$(MAKECMDGOALS)),)
+MISSING_PKGS := $(strip $(foreach p,$(PKGS),$(if $(shell pkg-config --exists $(p) && echo ok),,$(p))))
+ifneq ($(MISSING_PKGS),)
+$(error missing development packages for: $(MISSING_PKGS). On Arch install \
+"wayland wayland-protocols cairo mesa base-devel")
+endif
+ifeq ($(strip $(WAYLAND_SCANNER)),)
+$(error wayland-scanner not found. Install it: Arch "wayland", Debian/Ubuntu \
+"libwayland-bin", Fedora "wayland-devel")
+endif
+ifeq ($(strip $(XML_XDG_SHELL)),)
+$(error xdg-shell.xml not found under "$(WL_PROTO_DIR)". Install the \
+wayland-protocols package: Arch "wayland-protocols", Debian/Ubuntu \
+"wayland-protocols", Fedora "wayland-protocols-devel". If it lives somewhere \
+unusual, pass the directory explicitly: make WL_PROTO_DIR=/path/to/wayland-protocols)
+endif
+endif
 
 PROTO_HDRS = build/wlr-layer-shell-unstable-v1-client-protocol.h \
              build/xdg-shell-client-protocol.h
