@@ -16,9 +16,13 @@
 #include <wayland-client.h>
 
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 
 #define MAX_SPLASHES 512
 #define BUFFER_COUNT 2
+
+/* How many outputs can have an fps-limit timer in the poll set at once. */
+#define MAX_TIMER_FDS 16
 
 /*
  * Drops are quantised into depth buckets. Each bucket is drawn once into a
@@ -55,6 +59,7 @@ struct config {
 	int damage;             /* DAMAGE_* */
 	int scale;              /* 0 = output scale */
 	bool gpu;               /* draw with OpenGL ES instead of shm */
+	bool pause_fullscreen;  /* stop drawing under a fullscreen window */
 	const char *output_name;/* restrict to this output, NULL = all */
 };
 
@@ -115,6 +120,28 @@ struct output {
 	struct surface *surface;
 };
 
+/* How many outputs one window is tracked on; more than this and it counts as
+ * covering every output it was last seen on. */
+#define TOPLEVEL_MAX_OUTPUTS 4
+
+/*
+ * A window as reported by the foreign toplevel protocol. Only used to notice
+ * that something went fullscreen on top of us. State arrives in batches, so
+ * fullscreen/minimized are collected and applied on the done event.
+ */
+struct toplevel {
+	struct wl_list link;
+	struct zwlr_foreign_toplevel_handle_v1 *handle;
+	struct wl_output *outputs[TOPLEVEL_MAX_OUTPUTS];
+	int noutputs;
+	bool fullscreen;
+	bool minimized;
+	bool activated;
+	bool next_fullscreen;
+	bool next_minimized;
+	bool next_activated;
+};
+
 struct gpu_surface;
 
 struct surface {
@@ -145,6 +172,8 @@ struct surface {
 	uint32_t last_time;     /* ms, from the frame callback */
 	double clock;           /* elapsed seconds (wind phase) */
 	double render_acc;      /* accumulator for the fps limit */
+	int timer_fd;           /* fps limit: waits out the skipped frames */
+	bool paused;            /* a fullscreen window covers this output */
 };
 
 struct state {
@@ -153,8 +182,10 @@ struct state {
 	struct wl_compositor *compositor;
 	struct wl_shm *shm;
 	struct zwlr_layer_shell_v1 *layer_shell;
+	struct zwlr_foreign_toplevel_manager_v1 *toplevel_manager;
 	uint32_t compositor_version;
 	struct wl_list outputs;
+	struct wl_list toplevels;
 	bool running;
 };
 

@@ -23,10 +23,9 @@ WL_PROTO_DIR := $(firstword $(wildcard \
                   /run/current-system/sw/share/wayland-protocols))
 endif
 
-# The layer shell protocol ships with the project; xdg-shell is needed because
-# layer-shell references the xdg_popup interface.
-XML_LAYER_SHELL := protocols/wlr-layer-shell-unstable-v1.xml
-XML_XDG_SHELL   := $(wildcard $(WL_PROTO_DIR)/stable/xdg-shell/xdg-shell.xml)
+# The wlr protocols ship with the project in protocols/; xdg-shell is needed
+# because layer-shell references the xdg_popup interface.
+XML_XDG_SHELL := $(wildcard $(WL_PROTO_DIR)/stable/xdg-shell/xdg-shell.xml)
 
 # Only complain when something is actually going to be built.
 ifeq ($(filter clean uninstall,$(MAKECMDGOALS)),)
@@ -48,8 +47,10 @@ endif
 endif
 
 PROTO_HDRS = build/wlr-layer-shell-unstable-v1-client-protocol.h \
+             build/wlr-foreign-toplevel-management-unstable-v1-client-protocol.h \
              build/xdg-shell-client-protocol.h
 PROTO_SRCS = build/wlr-layer-shell-unstable-v1-protocol.c \
+             build/wlr-foreign-toplevel-management-unstable-v1-protocol.c \
              build/xdg-shell-protocol.c
 
 OBJS = build/rainhypr.o build/gpu.o $(PROTO_SRCS:.c=.o)
@@ -62,10 +63,11 @@ rainhypr: $(OBJS)
 build:
 	@mkdir -p build
 
-build/wlr-layer-shell-unstable-v1-client-protocol.h: $(XML_LAYER_SHELL) | build
+# The protocols that ship in protocols/ - layer shell and foreign toplevel.
+build/%-client-protocol.h: protocols/%.xml | build
 	$(WAYLAND_SCANNER) client-header $< $@
 
-build/wlr-layer-shell-unstable-v1-protocol.c: $(XML_LAYER_SHELL) | build
+build/%-protocol.c: protocols/%.xml | build
 	$(WAYLAND_SCANNER) private-code $< $@
 
 build/xdg-shell-client-protocol.h: $(XML_XDG_SHELL) | build

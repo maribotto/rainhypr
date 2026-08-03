@@ -24,6 +24,9 @@ events pass straight through to the desktop.
   is read from the output's `wl_output` scale.
 - Outputs can be plugged and unplugged while running; surfaces are created and
   torn down automatically.
+- The rain holds still while a fullscreen window covers the output, which lets
+  the compositor scan that window out directly — see [GPU load](#gpu-load).
+  `--no-pause` turns this off.
 
 ## Building
 
@@ -56,8 +59,9 @@ make
 If a dependency is missing, `make` says which one and which package provides
 it rather than failing on a missing header.
 
-The layer shell protocol XML ships in `protocols/`, so no separate
-`wlr-protocols` package is needed. `xdg-shell.xml` comes from
+The wlr protocol XMLs — layer shell and foreign toplevel management — ship in
+`protocols/`, so no separate `wlr-protocols` package is needed. `xdg-shell.xml`
+comes from
 `wayland-protocols`; the Makefile finds it via `pkg-config` and falls back to
 the usual system prefixes. If it lives somewhere else, point at it directly:
 
@@ -86,13 +90,14 @@ sudo make install        # /usr/local/bin/rainhypr
 | `-g, --gust N` | gust strength, default 0.35 |
 | `-a, --alpha N` | opacity 0…1, default 1.0 |
 | `-c, --color RRGGBB` | drop colour, default `B8D1F2` |
-| `-f, --fps N` | frame rate cap, default the output refresh rate |
+| `-f, --fps N` | frame rate cap, default the output refresh rate; the main lever on GPU load |
 | `-l, --layer NAME` | `background`, `bottom`, `top` or `overlay` |
 | `-o, --output NAME` | restrict to this output, e.g. `HDMI-A-2` |
 | `-S, --no-splash` | no splashes |
 | `--cpu` | draw in software (the GPU is used by default) |
 | `--scale N` | draw resolution: `1` = lightest, `0` = output scale (`--cpu` only) |
 | `--damage MODE` | `full`, `tiles` or `rects` — see performance (`--cpu` only) |
+| `--no-pause` | keep drawing under a fullscreen window |
 | `--bench` | measure CPU drawing speed with no compositor involved |
 
 Quit with `Ctrl-C` or `SIGTERM`.
@@ -106,8 +111,8 @@ Quit with `Ctrl-C` or `SIGTERM`.
 # Downpour with a crosswind
 ./rainhypr -D 700 -s 1.6 -w 0.45 -g 0.5
 
-# Light CPU load on a large 4K display
-./rainhypr -f 30 -D 180
+# Light load on a large 4K display: the fps cap is what the GPU feels
+./rainhypr -f 20 -D 180
 
 # Green "matrix" rain on one monitor only
 ./rainhypr -c 66FF99 -o DP-1
@@ -153,6 +158,45 @@ The breakdown of CPU drawing alone, with no compositor involved:
 ```sh
 ./rainhypr --bench
 ```
+
+### GPU load
+
+The figures above are CPU time and say nothing about the GPU, where a
+full-screen surface is the whole story: the compositor has to blend 3840×2160
+pixels over the wallpaper on every refresh, and it cannot scan the wallpaper
+out directly while doing so. Measured as GPU render-engine utilisation
+(`drm-engine-render` in `/proc/<pid>/fdinfo`) on the same display:
+
+| Settings | rainhypr | Hyprland | total |
+| --- | --- | --- | --- |
+| nothing running | — | 5.8 % | 5.8 % |
+| **defaults (60 fps)** | **0.4 %** | **23.0 %** | **23.4 %** |
+| `--fps 30` | 0.3 % | 20.2 % | 20.5 % |
+| `--fps 20` | 0.3 % | 16.6 % | 16.9 % |
+| `--fps 10` | 0.1 % | 12.8 % | 12.9 % |
+| defaults, fullscreen window on top | 0.0 % | 1.8 % | 1.8 % |
+
+That last row is what the pause is for. While a fullscreen window covers the
+output rainhypr requests no frame callback and commits nothing, so the
+compositor can scan that window out directly instead of blending the screen
+every refresh: 23 % of the GPU becomes 2 %, less than an idle desktop with no
+rain at all. Without the pause (`--no-pause`) a covered surface costs exactly
+as much as a visible one — the compositor has no idea the drops are invisible.
+
+Which window counts is decided over
+`wlr-foreign-toplevel-management-unstable-v1`: fullscreen, not minimised,
+activated, and on this output. Activation is in there because the protocol says
+nothing about workspaces, and without it a fullscreen window parked on a hidden
+workspace would stop the rain on the workspace you are actually looking at. The
+trade is that a fullscreen window which loses focus lets the rain resume
+underneath it, where it is invisible but no longer free.
+
+Our own drawing is a rounding error, so `--fps` is the knob that matters — and
+it works by leaving the compositor alone rather than by drawing less. Between
+two frames rainhypr holds no frame callback and commits nothing, which lets the
+compositor skip the whole redraw; a client that keeps a callback outstanding
+makes it repaint the output every refresh whether or not anything changed. The
+drop count barely moves the number here, the same as in CPU mode.
 
 ### Damage strategy
 

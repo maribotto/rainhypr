@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,6 +41,7 @@ struct config cfg = {
 	.damage = DAMAGE_FULL,
 	.scale = 0,
 	.gpu = true,
+	.pause_fullscreen = true,
 	.output_name = NULL,
 };
 
@@ -728,9 +730,32 @@ static void surface_damage_tiles(struct surface *s, const struct rectlist *lists
 	}
 }
 
+static void surface_arm_timer(struct surface *s, double seconds)
+{
+	if (s->timer_fd < 0)
+		return;
+	if (seconds < 0.0005)
+		seconds = 0.0005;
+
+	struct itimerspec its = {0};
+	its.it_value.tv_sec = (time_t)seconds;
+	its.it_value.tv_nsec = (long)((seconds - (double)its.it_value.tv_sec) * 1e9);
+	timerfd_settime(s->timer_fd, 0, &its, NULL);
+}
+
+/* The surface a fired fps-limit timer belongs to, or NULL if it is gone. */
+static struct surface *surface_by_timer(int fd)
+{
+	struct output *o;
+	wl_list_for_each(o, &state.outputs, link)
+		if (o->surface && o->surface->timer_fd == fd)
+			return o->surface;
+	return NULL;
+}
+
 static void surface_frame(struct surface *s, uint32_t time)
 {
-	if (!s->configured)
+	if (!s->configured || s->paused)
 		return;
 
 	double dt;
@@ -747,15 +772,20 @@ static void surface_frame(struct surface *s, uint32_t time)
 	surface_step(s, dt);
 
 	/*
-	 * fps limit: request another frame but skip drawing. This is only safe
-	 * once the surface already has a buffer - otherwise it would stay
-	 * unmapped and no frame callbacks would ever arrive.
+	 * fps limit: wait out the skipped frames on a timer rather than asking
+	 * for another frame callback. A pending callback keeps the compositor
+	 * redrawing the whole output every refresh, which on a full-screen
+	 * surface costs far more than our own drawing does; with no callback
+	 * outstanding and nothing committed it can leave the screen alone.
+	 *
+	 * This is only safe once the surface already has a buffer - before that
+	 * it would stay unmapped and no frame callbacks would ever arrive.
 	 */
 	if (cfg.fps > 0 && (s->prev_buf || (cfg.gpu && s->gpu_drawn))) {
 		s->render_acc += dt;
-		if (s->render_acc < 1.0 / cfg.fps) {
-			surface_request_frame(s);
-			wl_surface_commit(s->wl_surface);
+		double period = 1.0 / cfg.fps;
+		if (s->render_acc < period) {
+			surface_arm_timer(s, period - s->render_acc);
 			return;
 		}
 		s->render_acc = 0.0;
@@ -841,6 +871,8 @@ static void surface_destroy(struct surface *s)
 		return;
 	if (s->frame_callback)
 		wl_callback_destroy(s->frame_callback);
+	if (s->timer_fd >= 0)
+		close(s->timer_fd);
 	if (cfg.gpu)
 		gpu_surface_fini(s);
 	for (int i = BUFFER_COUNT - 1; i >= 0; i--)
@@ -903,6 +935,9 @@ static void output_create_surface(struct output *out)
 		return;
 
 	s->output = out;
+	s->timer_fd = cfg.fps > 0
+		? timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)
+		: -1;
 	s->scale = cfg.scale > 0 ? cfg.scale : (out->scale > 0 ? out->scale : 1);
 	s->wl_surface = wl_compositor_create_surface(state.compositor);
 
@@ -998,6 +1033,201 @@ static const struct wl_output_listener output_listener = {
 /* Registry                                                            */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Foreign toplevels: hold still under a fullscreen window             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Drawing under a window that covers the whole output is wasted work, and it
+ * is expensive work: while we keep committing, the compositor has to blend
+ * the output every refresh instead of scanning the fullscreen window out
+ * directly. The foreign toplevel protocol is what tells us that is happening.
+ */
+
+static void surface_set_paused(struct surface *s, bool paused)
+{
+	if (s->paused == paused)
+		return;
+	s->paused = paused;
+
+	if (paused) {
+		if (s->timer_fd >= 0) {
+			struct itimerspec off = {0};
+			timerfd_settime(s->timer_fd, 0, &off, NULL);
+		}
+		return;   /* no callback requested, no commit: we go quiet */
+	}
+
+	/* Resuming: the clock jumped, so start dt fresh rather than let the
+	 * whole pause land on one frame. */
+	s->last_time = 0;
+	s->render_acc = 0.0;
+	if (!s->frame_callback)
+		surface_frame(s, (uint32_t)now_ms());
+}
+
+/*
+ * The protocol says nothing about workspaces, so a fullscreen window sitting
+ * on a hidden workspace looks exactly like one in front of us. Requiring it to
+ * be activated as well sorts that out: switching away from the workspace moves
+ * the activation elsewhere. The cost is that a fullscreen window which loses
+ * focus lets the rain start again underneath it - invisible, only wasteful.
+ */
+static bool output_covered(const struct output *out)
+{
+	struct toplevel *t;
+	wl_list_for_each(t, &state.toplevels, link) {
+		if (!t->fullscreen || t->minimized || !t->activated)
+			continue;
+		for (int i = 0; i < t->noutputs; i++)
+			if (t->outputs[i] == out->wl_output)
+				return true;
+	}
+	return false;
+}
+
+static void toplevels_apply(void)
+{
+	struct output *out;
+	wl_list_for_each(out, &state.outputs, link)
+		if (out->surface)
+			surface_set_paused(out->surface, output_covered(out));
+}
+
+static void toplevel_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
+                           const char *title)
+{
+	(void)data; (void)h; (void)title;
+}
+
+static void toplevel_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
+                            const char *app_id)
+{
+	(void)data; (void)h; (void)app_id;
+}
+
+static void toplevel_output_enter(void *data,
+                                  struct zwlr_foreign_toplevel_handle_v1 *h,
+                                  struct wl_output *output)
+{
+	(void)h;
+	struct toplevel *t = data;
+
+	for (int i = 0; i < t->noutputs; i++)
+		if (t->outputs[i] == output)
+			return;
+	if (t->noutputs < TOPLEVEL_MAX_OUTPUTS)
+		t->outputs[t->noutputs++] = output;
+}
+
+static void toplevel_output_leave(void *data,
+                                  struct zwlr_foreign_toplevel_handle_v1 *h,
+                                  struct wl_output *output)
+{
+	(void)h;
+	struct toplevel *t = data;
+
+	for (int i = 0; i < t->noutputs; i++) {
+		if (t->outputs[i] != output)
+			continue;
+		t->outputs[i] = t->outputs[--t->noutputs];
+		return;
+	}
+}
+
+/* State is a full replacement, and it only takes effect on done. */
+static void toplevel_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
+                           struct wl_array *states)
+{
+	(void)h;
+	struct toplevel *t = data;
+
+	t->next_fullscreen = false;
+	t->next_minimized = false;
+	t->next_activated = false;
+
+	uint32_t *st;
+	wl_array_for_each(st, states) {
+		if (*st == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN)
+			t->next_fullscreen = true;
+		else if (*st == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED)
+			t->next_minimized = true;
+		else if (*st == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED)
+			t->next_activated = true;
+	}
+}
+
+static void toplevel_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
+{
+	(void)h;
+	struct toplevel *t = data;
+
+	t->fullscreen = t->next_fullscreen;
+	t->minimized = t->next_minimized;
+	t->activated = t->next_activated;
+	toplevels_apply();
+}
+
+static void toplevel_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
+{
+	struct toplevel *t = data;
+
+	wl_list_remove(&t->link);
+	zwlr_foreign_toplevel_handle_v1_destroy(h);
+	free(t);
+	toplevels_apply();
+}
+
+static void toplevel_parent(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
+                            struct zwlr_foreign_toplevel_handle_v1 *parent)
+{
+	(void)data; (void)h; (void)parent;
+}
+
+static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_listener = {
+	.title        = toplevel_title,
+	.app_id       = toplevel_app_id,
+	.output_enter = toplevel_output_enter,
+	.output_leave = toplevel_output_leave,
+	.state        = toplevel_state,
+	.done         = toplevel_done,
+	.closed       = toplevel_closed,
+	.parent       = toplevel_parent,
+};
+
+static void toplevel_manager_toplevel(void *data,
+                                      struct zwlr_foreign_toplevel_manager_v1 *mgr,
+                                      struct zwlr_foreign_toplevel_handle_v1 *handle)
+{
+	(void)data; (void)mgr;
+
+	struct toplevel *t = calloc(1, sizeof(*t));
+	if (!t) {
+		zwlr_foreign_toplevel_handle_v1_destroy(handle);
+		return;
+	}
+	t->handle = handle;
+	wl_list_insert(&state.toplevels, &t->link);
+	zwlr_foreign_toplevel_handle_v1_add_listener(handle, &toplevel_listener, t);
+}
+
+static void toplevel_manager_finished(void *data,
+                                      struct zwlr_foreign_toplevel_manager_v1 *mgr)
+{
+	(void)data;
+	zwlr_foreign_toplevel_manager_v1_destroy(mgr);
+	state.toplevel_manager = NULL;
+}
+
+static const struct zwlr_foreign_toplevel_manager_v1_listener toplevel_manager_listener = {
+	.toplevel = toplevel_manager_toplevel,
+	.finished = toplevel_manager_finished,
+};
+
+/* ------------------------------------------------------------------ */
+/* registry                                                            */
+/* ------------------------------------------------------------------ */
+
 static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
                             const char *iface, uint32_t version)
 {
@@ -1013,6 +1243,16 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 		uint32_t v = version < 4 ? version : 4;
 		state.layer_shell = wl_registry_bind(reg, name,
 		                                     &zwlr_layer_shell_v1_interface, v);
+	} else if (cfg.pause_fullscreen &&
+	           strcmp(iface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
+		/* The fullscreen state is only reported from version 2 on. */
+		if (version < 2)
+			return;
+		uint32_t v = version < 3 ? version : 3;
+		state.toplevel_manager = wl_registry_bind(reg, name,
+			&zwlr_foreign_toplevel_manager_v1_interface, v);
+		zwlr_foreign_toplevel_manager_v1_add_listener(
+			state.toplevel_manager, &toplevel_manager_listener, NULL);
 	} else if (strcmp(iface, wl_output_interface.name) == 0) {
 		struct output *out = calloc(1, sizeof(*out));
 		if (!out)
@@ -1075,6 +1315,7 @@ static void usage(const char *argv0)
 "      --scale N       draw resolution: 1 = lightest, 0 = output scale\n"
 "                      (--cpu only)\n"
 "      --damage MODE   full|tiles|rects, default full (--cpu only)\n"
+"      --no-pause      keep drawing under a fullscreen window\n"
 "      --bench         measure CPU drawing speed with no compositor\n"
 "  -h, --help          this help\n"
 "\n"
@@ -1133,6 +1374,7 @@ static bool parse_args(int argc, char **argv)
 		{ "scale",     required_argument, NULL,  3  },
 		{ "gpu",       no_argument,       NULL, 'G' },
 		{ "cpu",       no_argument,       NULL,  4  },
+		{ "no-pause",  no_argument,       NULL,  5  },
 		{ "help",      no_argument,       NULL, 'h' },
 		{ 0, 0, 0, 0 },
 	};
@@ -1150,6 +1392,7 @@ static bool parse_args(int argc, char **argv)
 		case 'S': cfg.splash = false; break;
 		case 'G': cfg.gpu = true; break;
 		case  4 : cfg.gpu = false; break;
+		case  5 : cfg.pause_fullscreen = false; break;
 		case 'c':
 			if (!parse_color(optarg, &cfg.r, &cfg.g, &cfg.b)) {
 				fprintf(stderr, "rainhypr: invalid colour '%s'\n", optarg);
@@ -1206,6 +1449,7 @@ int main(int argc, char **argv)
 		return run_bench(1920, 1080, 2, 200);
 
 	wl_list_init(&state.outputs);
+	wl_list_init(&state.toplevels);
 
 	if (pipe2(sig_pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
 		fprintf(stderr, "rainhypr: pipe2 failed: %s\n", strerror(errno));
@@ -1278,12 +1522,28 @@ int main(int argc, char **argv)
 			break;
 		}
 
-		struct pollfd fds[2] = {
+		/*
+		 * The wayland socket, the signal pipe, and one fps-limit timer
+		 * per output. Outputs beyond the array simply keep drawing at
+		 * the refresh rate.
+		 */
+		struct pollfd fds[2 + MAX_TIMER_FDS] = {
 			{ .fd = wl_fd,       .events = POLLIN },
 			{ .fd = sig_pipe[0], .events = POLLIN },
 		};
+		int nfds = 2;
 
-		if (poll(fds, 2, -1) < 0) {
+		wl_list_for_each(out, &state.outputs, link) {
+			if (nfds == 2 + MAX_TIMER_FDS)
+				break;
+			if (!out->surface || out->surface->timer_fd < 0)
+				continue;
+			fds[nfds].fd = out->surface->timer_fd;
+			fds[nfds].events = POLLIN;
+			nfds++;
+		}
+
+		if (poll(fds, (nfds_t)nfds, -1) < 0) {
 			wl_display_cancel_read(state.display);
 			if (errno == EINTR)
 				continue;
@@ -1306,6 +1566,29 @@ int main(int argc, char **argv)
 			if (fds[0].revents & (POLLERR | POLLHUP))
 				break;   /* the compositor closed the connection */
 		}
+
+		/*
+		 * Draw the frames the fps limit deferred. Look the surface up by
+		 * fd rather than caching it: dispatching above may have torn one
+		 * down if an output was unplugged.
+		 */
+		for (int i = 2; i < nfds; i++) {
+			if (!(fds[i].revents & POLLIN))
+				continue;
+
+			uint64_t ticks;
+			if (read(fds[i].fd, &ticks, sizeof(ticks)) != sizeof(ticks))
+				continue;
+
+			/*
+			 * now_ms() is CLOCK_MONOTONIC, the same base wlroots
+			 * stamps frame callbacks with, so dt stays sane when the
+			 * two paths alternate.
+			 */
+			struct surface *s = surface_by_timer(fds[i].fd);
+			if (s)
+				surface_frame(s, (uint32_t)now_ms());
+		}
 	}
 
 	struct output *tmp;
@@ -1316,6 +1599,14 @@ int main(int argc, char **argv)
 		free(out->name);
 		free(out);
 	}
+	struct toplevel *t, *ttmp;
+	wl_list_for_each_safe(t, ttmp, &state.toplevels, link) {
+		wl_list_remove(&t->link);
+		zwlr_foreign_toplevel_handle_v1_destroy(t->handle);
+		free(t);
+	}
+	if (state.toplevel_manager)
+		zwlr_foreign_toplevel_manager_v1_destroy(state.toplevel_manager);
 	if (state.layer_shell)
 		zwlr_layer_shell_v1_destroy(state.layer_shell);
 	if (state.compositor)
