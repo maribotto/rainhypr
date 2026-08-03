@@ -2,7 +2,8 @@
 
 A rain animation over the desktop wallpaper on Wayland. Written in C; the
 window is created with the `wlr-layer-shell` protocol, so it works on
-Hyprland, sway and other wlroots-based compositors.
+Hyprland, sway and other wlroots-based compositors — see
+[Compatibility](#compatibility).
 
 There are two drawing backends. **GPU** (EGL and OpenGL ES 2) is the default
 and roughly eight times lighter on a 4K display. **CPU** (cairo plus a custom
@@ -27,6 +28,54 @@ events pass straight through to the desktop.
 - The rain holds still while a fullscreen window covers the output, which lets
   the compositor scan that window out directly — see [GPU load](#gpu-load).
   `--no-pause` turns this off.
+
+## Compatibility
+
+What rainhypr needs at runtime is short:
+
+- **`zwlr_layer_shell_v1`** — required. Without it the program prints `the
+  compositor does not support wlr-layer-shell` and exits. This one global
+  decides whether rainhypr runs at all.
+- **`wl_compositor`, `wl_shm`, `wl_output`** — required, at any version.
+  `wl_compositor` 4 buys `wl_surface_damage_buffer`; older versions fall back
+  to `wl_surface_damage`.
+- **`zwlr_foreign_toplevel_manager_v1` version 2 or later** — optional, and
+  only for the fullscreen pause. Fullscreen is not among the states before
+  version 2. If it is missing the rain runs exactly as usual, it just keeps
+  drawing under fullscreen windows.
+- **EGL and OpenGL ES 2** — optional. Without them the CPU backend takes over
+  on its own.
+
+`xdg-shell` is *not* needed at runtime — rainhypr never binds `xdg_wm_base`.
+It is a build-time dependency only, because the layer shell XML refers to
+`xdg_popup` in its `get_popup` request.
+
+| Compositor | Rain | Fullscreen pause |
+| --- | --- | --- |
+| Hyprland | yes — tested, 0.55.4 | yes — tested |
+| sway, Wayfire, river, labwc, dwl, Cage, hikari | yes, layer shell is native to wlroots | yes, the wlr toplevel protocol ships with it |
+| niri, cosmic-comp (Smithay) | yes, both implement layer shell | unverified — both have toplevel protocols of their own, which may or may not include the wlr one |
+| KWin / Plasma Wayland | likely, KWin implements layer shell | unlikely, KWin uses its own `plasma-window-management` |
+| Mir-based (Ubuntu Frame, Miriway) | likely, Mir implements layer shell | unverified |
+| GNOME / Mutter | **no** — Mutter does not implement layer shell and does not intend to | — |
+| Weston | **no** — its own `weston-desktop-shell` instead | — |
+| i3, bspwm, awesome, dwm, xmonad, openbox | **no** — X11 window managers | — |
+
+Only the Hyprland row is measured; the rest follows from which protocols each
+compositor implements, so treat the unverified rows as such. The X11 row is not
+a gap to be filled: rainhypr is a native Wayland client, layer shell has no X11
+equivalent, and XWayland does not help because XWayland clients cannot speak
+Wayland protocols.
+
+Checking a machine takes a second:
+
+```sh
+wayland-info | grep -E 'layer_shell|foreign_toplevel'
+```
+
+`zwlr_layer_shell_v1` in the output means the rain will run;
+`zwlr_foreign_toplevel_manager_v1` at version 2 or 3 means the pause works too.
+`wayland-info` comes from `wayland-utils` on Arch and Debian/Ubuntu.
 
 ## Building
 
