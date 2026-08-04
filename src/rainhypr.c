@@ -42,10 +42,11 @@ struct config cfg = {
 	.scale = 0,
 	.gpu = true,
 	.pause_fullscreen = true,
+	.tray = true,
 	.output_name = NULL,
 };
 
-struct state state = { .running = true };
+struct state state = { .running = true, .rain_on = true };
 
 
 /* ------------------------------------------------------------------ */
@@ -1086,12 +1087,70 @@ static bool output_covered(const struct output *out)
 	return false;
 }
 
+/* Blank the surface so switching the rain off actually clears the screen. */
+static void surface_blank(struct surface *s)
+{
+	if (!s->configured)
+		return;
+
+	if (cfg.gpu && s->gpu_drawn) {
+		gpu_clear(s);
+		return;
+	}
+
+	struct buffer *buf = surface_next_buffer(s);
+	if (!buf)
+		return;
+
+	memset(buf->data, 0, buf->size);
+	rectlist_reset(&buf->dirty);
+	buf->busy = true;
+
+	wl_surface_attach(s->wl_surface, buf->wl_buffer, 0, 0);
+	if (state.compositor_version >= 4)
+		wl_surface_damage_buffer(s->wl_surface, 0, 0, INT32_MAX, INT32_MAX);
+	else
+		wl_surface_damage(s->wl_surface, 0, 0, INT32_MAX, INT32_MAX);
+
+	s->prev_buf = buf;
+	s->damage_all = true;
+	wl_surface_commit(s->wl_surface);
+}
+
+/* A surface draws when the rain is on and nothing is covering its output. */
+static void surface_apply_pause(struct output *out)
+{
+	if (!out->surface)
+		return;
+	surface_set_paused(out->surface, !state.rain_on || output_covered(out));
+}
+
 static void toplevels_apply(void)
 {
 	struct output *out;
 	wl_list_for_each(out, &state.outputs, link)
-		if (out->surface)
-			surface_set_paused(out->surface, output_covered(out));
+		surface_apply_pause(out);
+}
+
+bool rain_enabled(void)
+{
+	return state.rain_on;
+}
+
+void rain_set_enabled(bool on)
+{
+	if (state.rain_on == on)
+		return;
+	state.rain_on = on;
+
+	struct output *out;
+	wl_list_for_each(out, &state.outputs, link) {
+		/* Blank before pausing: pausing alone would freeze the last
+		 * frame on screen rather than clear it. */
+		if (!on && out->surface)
+			surface_blank(out->surface);
+		surface_apply_pause(out);
+	}
 }
 
 static void toplevel_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h,
@@ -1316,6 +1375,7 @@ static void usage(const char *argv0)
 "                      (--cpu only)\n"
 "      --damage MODE   full|tiles|rects, default full (--cpu only)\n"
 "      --no-pause      keep drawing under a fullscreen window\n"
+"      --no-tray       no tray icon\n"
 "      --bench         measure CPU drawing speed with no compositor\n"
 "  -h, --help          this help\n"
 "\n"
@@ -1375,6 +1435,7 @@ static bool parse_args(int argc, char **argv)
 		{ "gpu",       no_argument,       NULL, 'G' },
 		{ "cpu",       no_argument,       NULL,  4  },
 		{ "no-pause",  no_argument,       NULL,  5  },
+		{ "no-tray",   no_argument,       NULL,  6  },
 		{ "help",      no_argument,       NULL, 'h' },
 		{ 0, 0, 0, 0 },
 	};
@@ -1393,6 +1454,7 @@ static bool parse_args(int argc, char **argv)
 		case 'G': cfg.gpu = true; break;
 		case  4 : cfg.gpu = false; break;
 		case  5 : cfg.pause_fullscreen = false; break;
+		case  6 : cfg.tray = false; break;
 		case 'c':
 			if (!parse_color(optarg, &cfg.r, &cfg.g, &cfg.b)) {
 				fprintf(stderr, "rainhypr: invalid colour '%s'\n", optarg);
@@ -1504,9 +1566,19 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (cfg.tray)
+		tray_init();
+
 	int wl_fd = wl_display_get_fd(state.display);
 
 	while (state.running) {
+		/*
+		 * Drain the bus first: sd-bus reports no poll events while its
+		 * read queue is occupied, and a toggle arriving here turns into
+		 * wayland requests that the flush below sends out.
+		 */
+		tray_dispatch();
+
 		/* Prepare the read before polling so no events are lost. */
 		while (wl_display_prepare_read(state.display) != 0) {
 			if (wl_display_dispatch_pending(state.display) < 0) {
@@ -1527,7 +1599,7 @@ int main(int argc, char **argv)
 		 * per output. Outputs beyond the array simply keep drawing at
 		 * the refresh rate.
 		 */
-		struct pollfd fds[2 + MAX_TIMER_FDS] = {
+		struct pollfd fds[3 + MAX_TIMER_FDS] = {
 			{ .fd = wl_fd,       .events = POLLIN },
 			{ .fd = sig_pipe[0], .events = POLLIN },
 		};
@@ -1540,6 +1612,15 @@ int main(int argc, char **argv)
 				continue;
 			fds[nfds].fd = out->surface->timer_fd;
 			fds[nfds].events = POLLIN;
+			nfds++;
+		}
+
+		int ntimers = nfds;
+		int tray_slot = -1;
+		if (tray_fd() >= 0) {
+			tray_slot = nfds;
+			fds[nfds].fd = tray_fd();
+			fds[nfds].events = tray_events();
 			nfds++;
 		}
 
@@ -1572,7 +1653,10 @@ int main(int argc, char **argv)
 		 * fd rather than caching it: dispatching above may have torn one
 		 * down if an output was unplugged.
 		 */
-		for (int i = 2; i < nfds; i++) {
+		if (tray_slot >= 0 && fds[tray_slot].revents)
+			tray_dispatch();
+
+		for (int i = 2; i < ntimers; i++) {
 			if (!(fds[i].revents & POLLIN))
 				continue;
 
@@ -1599,6 +1683,8 @@ int main(int argc, char **argv)
 		free(out->name);
 		free(out);
 	}
+	tray_fini();
+
 	struct toplevel *t, *ttmp;
 	wl_list_for_each_safe(t, ttmp, &state.toplevels, link) {
 		wl_list_remove(&t->link);

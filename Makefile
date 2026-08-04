@@ -4,8 +4,16 @@ PREFIX  ?= /usr/local
 CC      ?= cc
 PKGS     = wayland-client wayland-egl cairo egl glesv2
 
+# The tray icon speaks D-Bus through sd-bus. Optional: without libsystemd the
+# icon is simply left out and everything else builds and runs as before.
+TRAY_PKG := $(shell pkg-config --exists libsystemd && echo libsystemd)
+ifneq ($(TRAY_PKG),)
+PKGS    += $(TRAY_PKG)
+TRAY_DEF = -DHAVE_TRAY
+endif
+
 CFLAGS  ?= -O2 -Wall -Wextra
-CFLAGS  += -std=c11 -Ibuild $(shell pkg-config --cflags $(PKGS))
+CFLAGS  += -std=c11 -Ibuild $(TRAY_DEF) $(shell pkg-config --cflags $(PKGS))
 LDLIBS   = $(shell pkg-config --libs $(PKGS)) -lm
 
 WAYLAND_SCANNER := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/null)
@@ -53,7 +61,7 @@ PROTO_SRCS = build/wlr-layer-shell-unstable-v1-protocol.c \
              build/wlr-foreign-toplevel-management-unstable-v1-protocol.c \
              build/xdg-shell-protocol.c
 
-OBJS = build/rainhypr.o build/gpu.o $(PROTO_SRCS:.c=.o)
+OBJS = build/rainhypr.o build/gpu.o build/tray.o $(PROTO_SRCS:.c=.o)
 
 all: rainhypr
 

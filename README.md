@@ -28,6 +28,8 @@ events pass straight through to the desktop.
 - The rain holds still while a fullscreen window covers the output, which lets
   the compositor scan that window out directly — see [GPU load](#gpu-load).
   `--no-pause` turns this off.
+- A tray icon switches the rain on and off with one click, where the desktop
+  provides a tray. `--no-tray` leaves it out.
 
 ## Compatibility
 
@@ -45,6 +47,10 @@ What rainhypr needs at runtime is short:
   drawing under fullscreen windows.
 - **EGL and OpenGL ES 2** — optional. Without them the CPU backend takes over
   on its own.
+- **A StatusNotifierWatcher on the session bus** — optional, and only for the
+  tray icon. Wayland has no tray protocol of its own; the icon is a D-Bus
+  object, so it appears wherever a shell implements the watcher (Waybar, KDE,
+  Quickshell-based shells, `snixembed`) and is quietly skipped where none does.
 
 `xdg-shell` is *not* needed at runtime — rainhypr never binds `xdg_wm_base`.
 It is a build-time dependency only, because the layer shell XML refers to
@@ -108,11 +114,17 @@ make
 If a dependency is missing, `make` says which one and which package provides
 it rather than failing on a missing header.
 
+One dependency is optional: the tray icon talks D-Bus through sd-bus, so the
+build looks for `libsystemd` (`systemd-devel` on Fedora, `libsystemd-dev` on
+Debian/Ubuntu, part of `systemd` on Arch). Where `pkg-config` does not find it,
+`src/tray.c` compiles to nothing and the binary is the same as before minus the
+icon — nothing else changes and no flag is needed.
+
 The wlr protocol XMLs — layer shell and foreign toplevel management — ship in
 `protocols/`, so no separate `wlr-protocols` package is needed. `xdg-shell.xml`
-comes from
-`wayland-protocols`; the Makefile finds it via `pkg-config` and falls back to
-the usual system prefixes. If it lives somewhere else, point at it directly:
+comes from `wayland-protocols`; the Makefile finds it via `pkg-config` and falls
+back to the usual system prefixes. If it lives somewhere else, point at it
+directly:
 
 ```sh
 make WL_PROTO_DIR=/path/to/wayland-protocols
@@ -147,6 +159,7 @@ sudo make install        # /usr/local/bin/rainhypr
 | `--scale N` | draw resolution: `1` = lightest, `0` = output scale (`--cpu` only) |
 | `--damage MODE` | `full`, `tiles` or `rects` — see performance (`--cpu` only) |
 | `--no-pause` | keep drawing under a fullscreen window |
+| `--no-tray` | no tray icon |
 | `--bench` | measure CPU drawing speed with no compositor involved |
 
 Quit with `Ctrl-C` or `SIGTERM`.

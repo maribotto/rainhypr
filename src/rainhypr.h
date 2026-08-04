@@ -60,6 +60,7 @@ struct config {
 	int scale;              /* 0 = output scale */
 	bool gpu;               /* draw with OpenGL ES instead of shm */
 	bool pause_fullscreen;  /* stop drawing under a fullscreen window */
+	bool tray;              /* offer a tray icon to switch the rain */
 	const char *output_name;/* restrict to this output, NULL = all */
 };
 
@@ -187,6 +188,7 @@ struct state {
 	struct wl_list outputs;
 	struct wl_list toplevels;
 	bool running;
+	bool rain_on;           /* the tray toggle; false = surfaces stay blank */
 };
 
 extern struct config cfg;
@@ -203,11 +205,27 @@ double wind_at(double t);
 /* GPU backend (gpu.c). All of these fail gracefully if EGL is absent.  */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Tray icon (tray.c). Everything is a no-op without libsystemd.       */
+/* ------------------------------------------------------------------ */
+
+bool tray_init(void);
+void tray_fini(void);
+int tray_fd(void);        /* -1 when there is no tray */
+short tray_events(void);  /* poll events the bus wants */
+void tray_dispatch(void);
+void tray_update(void);   /* the icon changed, tell the host */
+
+/* Implemented in rainhypr.c; the tray toggles the rain through these. */
+void rain_set_enabled(bool on);
+bool rain_enabled(void);
+
 bool gpu_init(struct wl_display *display);
 void gpu_fini(void);
 bool gpu_surface_init(struct surface *s);
 void gpu_surface_fini(struct surface *s);
 void gpu_surface_resize(struct surface *s);
 bool gpu_render(struct surface *s);
+bool gpu_clear(struct surface *s);
 
 #endif /* RAINHYPR_H */

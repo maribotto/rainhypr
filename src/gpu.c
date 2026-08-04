@@ -579,3 +579,20 @@ bool gpu_render(struct surface *s)
 	/* eglSwapBuffers attaches the buffer and commits the surface. */
 	return eglSwapBuffers(gpu.dpy, s->gpu->egl_surface) == EGL_TRUE;
 }
+
+/* Blank the surface: used when the rain is switched off from the tray. */
+bool gpu_clear(struct surface *s)
+{
+	if (!s->gpu || !gpu.ready)
+		return false;
+
+	if (!eglMakeCurrent(gpu.dpy, s->gpu->egl_surface, s->gpu->egl_surface,
+	                    gpu.ctx))
+		return false;
+
+	glViewport(0, 0, s->gpu->width, s->gpu->height);
+	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+
+	return eglSwapBuffers(gpu.dpy, s->gpu->egl_surface) == EGL_TRUE;
+}
