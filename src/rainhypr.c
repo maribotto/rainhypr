@@ -887,6 +887,8 @@ static void surface_destroy(struct surface *s)
 	free(s);
 }
 
+static bool output_covered(const struct output *out);
+
 static void layer_surface_configure(void *data,
                                     struct zwlr_layer_surface_v1 *ls,
                                     uint32_t serial, uint32_t w, uint32_t h)
@@ -906,7 +908,18 @@ static void layer_surface_configure(void *data,
 		if (cfg.gpu && !gpu_surface_init(s))
 			gpu_fallback("EGL surface setup failed");
 		s->configured = true;
-		surface_frame(s, 0);
+
+		/*
+		 * A surface can appear long after the rain was switched off -
+		 * unplugging a monitor, or switching one off, takes the output
+		 * global away and brings a fresh one back. Start it in whatever
+		 * state the rain is actually in, or the new surface would draw
+		 * while the tray icon still says off, and the next click would
+		 * only put the two back in agreement.
+		 */
+		s->paused = !state.rain_on || output_covered(s->output);
+		if (!s->paused)
+			surface_frame(s, 0);
 	}
 }
 
