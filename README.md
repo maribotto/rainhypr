@@ -32,7 +32,9 @@ events pass straight through to the desktop.
   the compositor scan that window out directly — see [GPU load](#gpu-load).
   `--no-pause` turns this off.
 - A tray icon switches the rain on and off with one click, where the desktop
-  provides a tray. `--no-tray` leaves it out.
+  provides a tray. Right-clicking it opens a menu to pick rain or snow, toggle
+  the rain and quit; the mode switches live, with no restart. `--no-tray`
+  leaves it out.
 
 ## Compatibility
 
@@ -54,6 +56,8 @@ What rainhypr needs at runtime is short:
   tray icon. Wayland has no tray protocol of its own; the icon is a D-Bus
   object, so it appears wherever a shell implements the watcher (Waybar, KDE,
   Quickshell-based shells, `snixembed`) and is quietly skipped where none does.
+  The right-click menu is a second object on `com.canonical.dbusmenu`, which
+  most but not all hosts drive; where one does not, left click still works.
 
 `xdg-shell` is *not* needed at runtime — rainhypr never binds `xdg_wm_base`.
 It is a build-time dependency only, because the layer shell XML refers to
