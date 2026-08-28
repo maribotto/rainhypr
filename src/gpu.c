@@ -59,6 +59,8 @@ static struct {
 
 	float *verts;           /* streamed vertex buffer */
 	int vert_cap;           /* capacity in vertices */
+
+	bool atlas_stale;       /* rain/snow changed: rebuild before drawing */
 } gpu;
 
 /* Per vertex: x, y, u, v, alpha */
@@ -177,7 +179,7 @@ static bool build_atlas(void)
 		double len = drop_len(z) * ATLAS_SS;
 		double wid = fmax(1.0, drop_width(z) * ATLAS_SS);
 		cell_w[b] = (int)ceil(wid) + 4;
-		cell_h[b] = (int)ceil(len + wid) + 4;
+		cell_h[b] = cfg.snow ? cell_w[b] : (int)ceil(len + wid) + 4;
 		x_off[b] = total_w;
 		total_w += cell_w[b];
 		if (cell_h[b] > total_h)
@@ -203,8 +205,12 @@ static bool build_atlas(void)
 		double wid = fmax(1.0, drop_width(z) * ATLAS_SS);
 
 		/* Opacity comes from the shader, so the atlas is drawn fully opaque. */
-		draw_atlas_drop(cr, x_off[b] + cell_w[b] / 2.0, cell_h[b] - 2.0,
-		                len, wid, 1.0);
+		if (cfg.snow)
+			draw_flake(cr, x_off[b] + cell_w[b] / 2.0, cell_h[b] / 2.0,
+			           len, 1.0);
+		else
+			draw_atlas_drop(cr, x_off[b] + cell_w[b] / 2.0, cell_h[b] - 2.0,
+			                len, wid, 1.0);
 
 		gpu.drops[b].u0 = (float)x_off[b] / total_w;
 		gpu.drops[b].u1 = (float)(x_off[b] + cell_w[b]) / total_w;
@@ -268,6 +274,16 @@ static bool build_atlas(void)
 	free(rgba);
 	cairo_surface_destroy(cs);
 	return true;
+}
+
+/*
+ * Switching between rain and snow changes every cell in the atlas. The
+ * rebuild needs a current GL context, which only exists inside a render, so
+ * this just marks it and gpu_render does the work.
+ */
+void gpu_invalidate_atlas(void)
+{
+	gpu.atlas_stale = true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -493,6 +509,14 @@ bool gpu_render(struct surface *s)
 	                    gpu.ctx))
 		return false;
 
+	if (gpu.atlas_stale && gpu.program) {
+		gpu.atlas_stale = false;
+		glDeleteTextures(1, &gpu.texture);
+		gpu.texture = 0;
+		if (!build_atlas())
+			return false;
+	}
+
 	int bw = s->gpu->width, bh = s->gpu->height;
 	glViewport(0, 0, bw, bh);
 	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -510,11 +534,15 @@ bool gpu_render(struct surface *s)
 		if (!verts_reserve(quads * 6))
 			return false;
 
-		/* Every drop shares one angle: vx/vy = wind * 0.55. */
-		double wind = wind_at(s->clock);
-		double fx = wind * 0.55, fy = 1.0;
-		double m = hypot(fx, fy);
-		fx /= m; fy /= m;
+		/* Every drop shares one angle: vx/vy = wind * 0.55. Flakes are
+		 * round and upright, so they keep the unrotated axes. */
+		double fx = 0.0, fy = 1.0;
+		if (!cfg.snow) {
+			double wind = wind_at(s->clock);
+			fx = wind * 0.55;
+			double m = hypot(fx, fy);
+			fx /= m; fy /= m;
+		}
 		double ex = fy, ey = -fx;   /* perpendicular */
 
 		float sc = (float)s->scale;
@@ -524,10 +552,17 @@ bool gpu_render(struct surface *s)
 			const struct drop *d = &s->drops[i];
 			const struct atlas_item *it = &gpu.drops[d->bucket];
 
-			/* The head sits at the cell bottom, so the quad extends upward. */
+			/*
+			 * A drop's head sits at the cell bottom, so its quad
+			 * extends upward from the position. A flake sits in the
+			 * middle of its cell, so its quad straddles it.
+			 */
+			float top    = cfg.snow ? it->h * sc * -0.5f : -it->h * sc;
+			float bottom = cfg.snow ? it->h * sc *  0.5f : 0.0f;
+
 			p = put_quad(p, it,
 			             (float)d->x * sc, (float)d->y * sc,
-			             it->w * sc * 0.5f, -it->h * sc, 0.0f,
+			             it->w * sc * 0.5f, top, bottom,
 			             (float)ex, (float)ey, (float)fx, (float)fy,
 			             (float)drop_alpha(d->z));
 		}

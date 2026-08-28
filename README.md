@@ -1,6 +1,6 @@
 # rainhypr
 
-A rain animation over the desktop wallpaper on Wayland. Written in C; the
+A rain — or snow — animation over the desktop wallpaper on Wayland. Written in C; the
 window is created with the `wlr-layer-shell` protocol, so it works on
 Hyprland, sway and other wlroots-based compositors — see
 [Compatibility](#compatibility).
@@ -21,6 +21,9 @@ events pass straight through to the desktop.
 - Wind and gusts: the slant varies smoothly as the sum of two sine waves at
   different rates.
 - Splashes along the bottom edge.
+- Snow mode (`--snow`): round flakes that fall at a tenth of the speed and
+  drift sideways on their own sine, so no two take the same path down. The
+  wind carries them rather than slanting them, since a flake barely falls.
 - Multi-monitor support — each output gets its own surface, and HiDPI scaling
   is read from the output's `wl_output` scale.
 - Outputs can be plugged and unplugged while running; surfaces are created and
@@ -155,6 +158,7 @@ sudo make install        # /usr/local/bin/rainhypr
 | `-l, --layer NAME` | `background`, `bottom`, `top` or `overlay` |
 | `-o, --output NAME` | restrict to this output, e.g. `HDMI-A-2` |
 | `-S, --no-splash` | no splashes |
+| `--snow` | start in snow instead of rain: slower, drifting, white. Implies `-S`. Switchable later from the tray menu |
 | `--cpu` | draw in software (the GPU is used by default) |
 | `--scale N` | draw resolution: `1` = lightest, `0` = output scale (`--cpu` only) |
 | `--damage MODE` | `full`, `tiles` or `rects` — see performance (`--cpu` only) |
@@ -178,6 +182,12 @@ Quit with `Ctrl-C` or `SIGTERM`.
 
 # Green "matrix" rain on one monitor only
 ./rainhypr -c 66FF99 -o DP-1
+
+# Snow
+./rainhypr --snow
+
+# A heavy, still snowfall: many flakes, no wind to carry them
+./rainhypr --snow -D 900 -w 0 -g 0.05
 ```
 
 ## Autostart

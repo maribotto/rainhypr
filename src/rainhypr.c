@@ -37,6 +37,7 @@ struct config cfg = {
 	.r = 0.72, .g = 0.82, .b = 0.95,
 	.fps = 0,
 	.layer = ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM,
+	.snow = false,
 	.splash = true,
 	.damage = DAMAGE_FULL,
 	.scale = 0,
@@ -47,6 +48,10 @@ struct config cfg = {
 };
 
 struct state state = { .running = true, .rain_on = true };
+
+/* What the command line asked for: --snow clears cfg.splash, and switching
+ * back to rain from the tray has to know what to restore. */
+static bool splash_wanted = true;
 
 
 /* ------------------------------------------------------------------ */
@@ -125,9 +130,49 @@ double bucket_z(int b)
 	return ((double)b + 0.5) / NBUCKETS;
 }
 
-double drop_len(double z)  { return (10.0 + 46.0 * z) * (0.7 + 0.3 * cfg.speed); }
-double drop_width(double z){ return 0.55 + 1.7 * z; }
-double drop_alpha(double z){ return (0.12 + 0.55 * z) * cfg.alpha; }
+/*
+ * For rain these are the length and width of a streak. For snow a flake is
+ * round, so the "length" is its diameter and the width follows it; the rest
+ * of the code then needs no special case for the sprite's extent.
+ */
+double drop_len(double z)
+{
+	if (cfg.snow)
+		return (2.6 + 8.4 * z) * (0.85 + 0.15 * cfg.speed);
+	return (10.0 + 46.0 * z) * (0.7 + 0.3 * cfg.speed);
+}
+
+double drop_width(double z)
+{
+	return cfg.snow ? drop_len(z) : 0.55 + 1.7 * z;
+}
+
+/* Flakes are opaque bodies rather than smears of light, so the near ones do
+ * not fade out the way a fast drop does. */
+double drop_alpha(double z)
+{
+	if (cfg.snow)
+		return (0.30 + 0.55 * z) * cfg.alpha;
+	return (0.12 + 0.55 * z) * cfg.alpha;
+}
+
+/*
+ * A flake: a soft round dot. The edge fades out rather than ending on a hard
+ * circle, which keeps it from looking like a bullet hole at small sizes and
+ * hides the resampling when the GPU scales the atlas down.
+ */
+void draw_flake(cairo_t *cr, double x, double y, double diam, double a)
+{
+	double r = fmax(0.5, diam * 0.5);
+	cairo_pattern_t *p = cairo_pattern_create_radial(x, y, 0.0, x, y, r);
+	cairo_pattern_add_color_stop_rgba(p, 0.0,  cfg.r, cfg.g, cfg.b, a);
+	cairo_pattern_add_color_stop_rgba(p, 0.55, cfg.r, cfg.g, cfg.b, a * 0.88);
+	cairo_pattern_add_color_stop_rgba(p, 1.0,  cfg.r, cfg.g, cfg.b, 0.0);
+	cairo_set_source(cr, p);
+	cairo_arc(cr, x, y, r, 0.0, 2.0 * M_PI);
+	cairo_fill(cr);
+	cairo_pattern_destroy(p);
+}
 
 static struct sprite sprites[NBUCKETS];
 static double sprite_dirx = 2.0;   /* impossible value = not built yet */
@@ -158,7 +203,9 @@ static void sprites_build(double dirx, double diry, int32_t scale)
 		double W = fmax(1.0, drop_width(z) * scale);
 		double a = drop_alpha(z);
 
-		double tx = -dirx * L, ty = -diry * L;
+		/* A flake has no tail: the sprite is a square centred on it. */
+		double tx = cfg.snow ? 0.0 : -dirx * L;
+		double ty = cfg.snow ? 0.0 : -diry * L;
 		double pad = W * 0.5 + 1.0;
 		double x0 = fmin(0.0, tx) - pad, x1 = fmax(0.0, tx) + pad;
 		double y0 = fmin(0.0, ty) - pad, y1 = fmax(0.0, ty) + pad;
@@ -176,6 +223,13 @@ static void sprites_build(double dirx, double diry, int32_t scale)
 		cairo_paint(cr);
 
 		cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+		if (cfg.snow) {
+			draw_flake(cr, sp->hx, sp->hy, L, a);
+			cairo_destroy(cr);
+			goto done;
+		}
+
 		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
 		cairo_set_line_width(cr, W);
 
@@ -191,6 +245,7 @@ static void sprites_build(double dirx, double diry, int32_t scale)
 		cairo_pattern_destroy(p);
 		cairo_destroy(cr);
 
+done:
 		cairo_surface_flush(sp->cs);
 		sp->px = (uint32_t *)cairo_image_surface_get_data(sp->cs);
 		sp->stride32 = cairo_image_surface_get_stride(sp->cs) / 4;
@@ -249,6 +304,13 @@ static void blit_sprite(struct buffer *buf, const struct sprite *sp,
 /* Drops                                                               */
 /* ------------------------------------------------------------------ */
 
+/* Sideways speed the wind drives a flake to, at full wind. Unlike rain this
+ * is not a fraction of the fall speed - a flake barely falls at all. */
+static double snow_wind_vx(double z)
+{
+	return 55.0 + 110.0 * z;
+}
+
 static void drop_spawn(struct drop *d, const struct surface *s, bool anywhere)
 {
 	int b = (int)(pow(frand(), 0.7) * NBUCKETS);
@@ -260,13 +322,30 @@ static void drop_spawn(struct drop *d, const struct surface *s, bool anywhere)
 
 	d->bucket = b;
 	d->z = z;
-	/* A little speed jitter so a depth bucket does not read as a layer. */
-	d->vy = (420.0 + 1150.0 * z) * cfg.speed * frange(0.95, 1.05);
-	d->vx = wind * d->vy * 0.55;
 
-	/* Horizontal margin so the wind slant leaves no gap at the edges. */
-	double margin = fabs(wind) * s->height * 0.6 + 40.0;
-	double len = drop_len(z);
+	double margin, len = drop_len(z);
+
+	if (cfg.snow) {
+		/* A flake falls at walking pace, so the wind carries it far
+		 * before it lands; the margin follows from how long it is on
+		 * screen rather than from a slant. */
+		d->vy = (16.0 + 52.0 * z) * cfg.speed * frange(0.9, 1.1);
+		d->vx = wind * snow_wind_vx(z);
+		d->phase = frange(0.0, 2.0 * M_PI);
+		d->sway  = frange(8.0, 30.0) * (0.5 + z);
+		d->swayr = frange(0.5, 1.6);
+
+		double cross = s->height / fmax(1.0, d->vy);
+		margin = fmin(s->width, fabs(d->vx) * cross + d->sway * 2.0) + 40.0;
+	} else {
+		/* A little speed jitter so a depth bucket does not read as a layer. */
+		d->vy = (420.0 + 1150.0 * z) * cfg.speed * frange(0.95, 1.05);
+		d->vx = wind * d->vy * 0.55;
+
+		/* Horizontal margin so the wind slant leaves no gap at the edges. */
+		margin = fabs(wind) * s->height * 0.6 + 40.0;
+	}
+
 	d->x = frange(-margin, s->width + margin);
 	d->y = anywhere ? frange(-s->height, s->height)
 	                : frange(-s->height * 0.35, -len);
@@ -318,14 +397,27 @@ static void surface_step(struct surface *s, double dt)
 	for (int i = 0; i < s->drop_count; i++) {
 		struct drop *d = &s->drops[i];
 
-		/* The wind eases horizontal velocity toward its target. */
-		double target_vx = wind * d->vy * 0.55;
-		d->vx += (target_vx - d->vx) * fmin(1.0, dt * 2.0);
+		if (cfg.snow) {
+			/* A flake has little mass to throw around, so it takes
+			 * its time coming up to the wind. */
+			double target_vx = wind * snow_wind_vx(d->z);
+			d->vx += (target_vx - d->vx) * fmin(1.0, dt * 0.8);
 
-		d->x += d->vx * dt;
+			double drift = sin(s->clock * d->swayr + d->phase) * d->sway;
+			d->x += (d->vx + drift) * dt;
+		} else {
+			/* The wind eases horizontal velocity toward its target. */
+			double target_vx = wind * d->vy * 0.55;
+			d->vx += (target_vx - d->vx) * fmin(1.0, dt * 2.0);
+
+			d->x += d->vx * dt;
+		}
+
 		d->y += d->vy * dt;
 
-		if (d->y - drop_len(d->z) > s->height) {
+		/* A streak hangs above its head, a flake is centred on it. */
+		double tail = cfg.snow ? drop_len(d->z) * 0.5 : drop_len(d->z);
+		if (d->y - tail > s->height) {
 			if (cfg.splash && d->z > 0.3 && frand() < 0.55)
 				splash_spawn(s, d->x, s->height, d->z);
 			drop_spawn(d, s, false);
@@ -360,11 +452,15 @@ static void draw_clear(struct buffer *buf, const struct rectlist *rl)
 static void draw_drops(struct buffer *buf, struct surface *s,
                        struct rectlist *dirty)
 {
-	/* Every drop shares one angle: vx/vy = wind * 0.55. */
-	double wind = wind_at(s->clock);
-	double dx = wind * 0.55, dy = 1.0;
-	double m = hypot(dx, dy);
-	dx /= m; dy /= m;
+	/* Every drop shares one angle: vx/vy = wind * 0.55. Flakes are round
+	 * and upright, so their sprite never depends on the wind. */
+	double dx = 0.0, dy = 1.0;
+	if (!cfg.snow) {
+		double wind = wind_at(s->clock);
+		dx = wind * 0.55;
+		double m = hypot(dx, dy);
+		dx /= m; dy /= m;
+	}
 
 	if (s->scale != sprite_scale || fabs(dx - sprite_dirx) > 0.002)
 		sprites_build(dx, dy, s->scale);
@@ -1150,6 +1246,52 @@ bool rain_enabled(void)
 	return state.rain_on;
 }
 
+bool rain_snow(void)
+{
+	return cfg.snow;
+}
+
+/*
+ * Rain and snow differ in the sprites, the fall speed and the drift, so the
+ * switch has to throw away everything derived from the old mode: the cached
+ * CPU sprites, the GPU atlas, and the drops themselves, whose velocities
+ * belong to the mode they were spawned in.
+ */
+void rain_set_snow(bool on)
+{
+	if (cfg.snow == on)
+		return;
+	cfg.snow = on;
+
+	/* Snow does not splash. Going back to rain restores whatever the
+	 * command line asked for rather than forcing splashes on. */
+	cfg.splash = on ? false : splash_wanted;
+
+	sprites_free();          /* CPU: rebuilt on the next draw */
+	gpu_invalidate_atlas();  /* GPU: rebuilt once a context is current */
+
+	struct output *out;
+	wl_list_for_each(out, &state.outputs, link) {
+		struct surface *s = out->surface;
+		if (!s)
+			continue;
+
+		/* Spawn across the whole height: starting them all above the
+		 * screen would leave it empty for a second. */
+		for (int i = 0; i < s->drop_count; i++)
+			drop_spawn(&s->drops[i], s, true);
+		for (int i = 0; i < MAX_SPLASHES; i++)
+			s->splashes[i].alive = false;
+
+		s->damage_all = true;
+	}
+}
+
+void rain_quit(void)
+{
+	state.running = false;
+}
+
 void rain_set_enabled(bool on)
 {
 	if (state.rain_on == on)
@@ -1389,6 +1531,8 @@ static void usage(const char *argv0)
 "      --damage MODE   full|tiles|rects, default full (--cpu only)\n"
 "      --no-pause      keep drawing under a fullscreen window\n"
 "      --no-tray       no tray icon\n"
+"      --snow          snowflakes instead of rain: slower, drifting, and\n"
+"                      white unless -c says otherwise. Implies -S\n"
 "      --bench         measure CPU drawing speed with no compositor\n"
 "  -h, --help          this help\n"
 "\n"
@@ -1427,6 +1571,7 @@ static bool parse_layer(const char *str, uint32_t *layer)
 }
 
 static bool bench_mode = false;
+static bool color_set = false;
 
 static bool parse_args(int argc, char **argv)
 {
@@ -1443,6 +1588,7 @@ static bool parse_args(int argc, char **argv)
 		{ "output",    required_argument, NULL, 'o' },
 		{ "no-splash", no_argument,       NULL, 'S' },
 		{ "bench",     no_argument,       NULL,  1  },
+		{ "snow",      no_argument,       NULL,  7  },
 		{ "damage",    required_argument, NULL,  2  },
 		{ "scale",     required_argument, NULL,  3  },
 		{ "gpu",       no_argument,       NULL, 'G' },
@@ -1473,6 +1619,7 @@ static bool parse_args(int argc, char **argv)
 				fprintf(stderr, "rainhypr: invalid colour '%s'\n", optarg);
 				return false;
 			}
+			color_set = true;
 			break;
 		case 'l':
 			if (!parse_layer(optarg, &cfg.layer)) {
@@ -1482,6 +1629,7 @@ static bool parse_args(int argc, char **argv)
 			break;
 		case 'o': cfg.output_name = optarg; break;
 		case  1 : bench_mode = true; break;
+		case  7 : cfg.snow = true; break;
 		case  3 : cfg.scale = atoi(optarg); break;
 		case  2 :
 			if (strcmp(optarg, "full") == 0)
@@ -1506,6 +1654,18 @@ static bool parse_args(int argc, char **argv)
 		cfg.alpha = 0.0;
 	if (cfg.alpha > 1.0)
 		cfg.alpha = 1.0;
+
+	splash_wanted = cfg.splash;
+	if (cfg.snow) {
+		/* Snow does not splash, and the rain default is a cold blue
+		 * that reads as grey once it stops being a highlight. */
+		cfg.splash = false;
+		if (!color_set) {
+			cfg.r = 0.97;
+			cfg.g = 0.98;
+			cfg.b = 1.0;
+		}
+	}
 	return true;
 }
 

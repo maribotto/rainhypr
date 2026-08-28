@@ -55,6 +55,7 @@ struct config {
 	double r, g, b;         /* drop colour */
 	int fps;                /* 0 = output refresh rate */
 	uint32_t layer;         /* zwlr_layer_shell_v1 layer */
+	bool snow;              /* snowflakes instead of raindrops */
 	bool splash;            /* splashes along the bottom edge */
 	int damage;             /* DAMAGE_* */
 	int scale;              /* 0 = output scale */
@@ -73,6 +74,12 @@ struct drop {
 	double vx, vy;    /* velocity, px/s */
 	double z;         /* depth 0..1, 1 = nearest (bucket midpoint) */
 	int bucket;       /* depth bucket -> sprite */
+
+	/* Snow only: a flake drifts sideways on its own sine instead of
+	 * falling straight, which is most of what makes it read as snow. */
+	double phase;     /* where in that sine it starts */
+	double sway;      /* amplitude, px/s */
+	double swayr;     /* rate, rad/s */
 };
 
 /* One depth bucket rendered ahead of time. */
@@ -216,15 +223,22 @@ short tray_events(void);  /* poll events the bus wants */
 void tray_dispatch(void);
 void tray_update(void);   /* the icon changed, tell the host */
 
-/* Implemented in rainhypr.c; the tray toggles the rain through these. */
+/* Implemented in rainhypr.c; the tray drives the rain through these. */
 void rain_set_enabled(bool on);
 bool rain_enabled(void);
+void rain_set_snow(bool on);
+bool rain_snow(void);
+void rain_quit(void);
+
+/* A snowflake, drawn the same way by both backends (rainhypr.c). */
+void draw_flake(cairo_t *cr, double x, double y, double diam, double a);
 
 bool gpu_init(struct wl_display *display);
 void gpu_fini(void);
 bool gpu_surface_init(struct surface *s);
 void gpu_surface_fini(struct surface *s);
 void gpu_surface_resize(struct surface *s);
+void gpu_invalidate_atlas(void);
 bool gpu_render(struct surface *s);
 bool gpu_clear(struct surface *s);
 
