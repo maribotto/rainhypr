@@ -1,5 +1,7 @@
 # rainhypr
 
+![Snowflake mode](https://i.imgur.com/5teQsEo.jpeg)
+
 A rain — or snow — animation over the desktop wallpaper on Wayland. Written in C; the
 window is created with the `wlr-layer-shell` protocol, so it works on
 Hyprland, sway and other wlroots-based compositors — see
